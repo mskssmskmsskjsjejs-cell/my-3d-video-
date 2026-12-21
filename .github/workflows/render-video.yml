@@ -1,0 +1,140 @@
+name: Render YouTube video
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_id:
+        description: 'Folder name under code/src/videos/'
+        required: true
+        default: '03_night_mail'
+      look:
+        description: 'Look (only 3D stories use it)'
+        required: true
+        default: lite
+        type: choice
+        options: [lite, full]
+
+permissions:
+  contents: read
+
+env:
+  VIDEO: ${{ inputs.video_id }}
+  REMOTION_LOOK: ${{ inputs.look }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      ranges: ${{ steps.plan.outputs.ranges }}
+      total: ${{ steps.plan.outputs.total }}
+    defaults:
+      run:
+        working-directory: code
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: code/package-lock.json
+      - name: Check the video folder
+        run: |
+          [[ "$VIDEO" =~ ^[A-Za-z0-9_]+$ ]] || { echo "Invalid video_id"; exit 1; }
+          test -d "src/videos/$VIDEO" || { echo "No folder src/videos/$VIDEO"; exit 1; }
+      - run: npm ci
+      - name: Type check and quality gate
+        run: |
+          npx tsc -p "src/videos/$VIDEO/tsconfig.json"
+          if [ -f "src/videos/$VIDEO/check_film.ts" ]; then
+            npx tsx "src/videos/$VIDEO/check_film.ts"
+          else
+            npx tsx --tsconfig "src/videos/$VIDEO/tsconfig.json" src/engine/check/gates.ts
+          fi
+      - name: One frame smoke test
+        run: |
+          npx remotion browser ensure
+          npx remotion still src/index.ts Video out/smoke.png --frame=60 --gl=swangle
+      - name: Plan the render parts
+        id: plan
+        run: |
+          total=$(grep -hoE "TOTAL_FRAMES = [0-9]+" "src/videos/$VIDEO/timeline.ts" | grep -oE "[0-9]+$")
+          test -n "$total" || { echo "TOTAL_FRAMES not found"; exit 1; }
+          ranges=$(node -e 'const t=+process.argv[1],n=16,s=Math.ceil(t/n),r=[];for(let i=0;i*s<t;i++)r.push({part:String(i).padStart(2,"0"),from:i*s,to:Math.min(t,(i+1)*s)-1});console.log(JSON.stringify(r))' "$total")
+          echo "total=$total" >> "$GITHUB_OUTPUT"
+          echo "ranges=$ranges" >> "$GITHUB_OUTPUT"
+
+  render:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.ranges) }}
+    defaults:
+      run:
+        working-directory: code
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: code/package-lock.json
+      - run: npm ci
+      - run: npx remotion browser ensure
+      - name: Render frames ${{ matrix.from }}-${{ matrix.to }}
+        run: >
+          npx remotion render src/index.ts Video "out/part_${{ matrix.part }}.mp4"
+          --frames=${{ matrix.from }}-${{ matrix.to }} --muted --codec=h264 --crf=20
+          --gl=swangle --concurrency=1 --timeout=120000
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.part }}
+          path: code/out/part_${{ matrix.part }}.mp4
+          retention-days: 1
+          compression-level: 0
+
+  join:
+    needs: [prepare, render]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+      - name: Install ffmpeg
+        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: Join parts and add the narration
+        run: |
+          set -e
+          for f in $(ls parts/part_*.mp4 | sort); do echo "file '$PWD/$f'"; done > list.txt
+          ffmpeg -v error -f concat -safe 0 -i list.txt -c copy video.mp4
+          set_file="code/src/videos/$VIDEO/set.tsx"
+          voice=$(grep -oE "voice: '[^']+'" "$set_file" | cut -d"'" -f2)
+          bed=$(grep -oE "bed: '[^']+'" "$set_file" | cut -d"'" -f2 || true)
+          out="${VIDEO}_3840x2160.mp4"
+          if [ -n "$bed" ]; then
+            ffmpeg -v error -i video.mp4 -i "code/public/$voice" -i "code/public/$bed" \
+              -filter_complex "[1:a]volume=3dB,aresample=48000[v];[2:a]aresample=48000[b];[v][b]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=false[a]" \
+              -map 0:v -map "[a]" -c:v copy -c:a aac -b:a 192k -movflags +faststart "$out"
+          else
+            ffmpeg -v error -i video.mp4 -i "code/public/$voice" -map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -movflags +faststart "$out"
+          fi
+      - name: Verify the MP4
+        run: |
+          out="${VIDEO}_3840x2160.mp4"
+          info=$(ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=width,height,r_frame_rate,nb_read_packets -of csv=p=0 "$out")
+          echo "$info"
+          test "$info" = "3840,2160,30/1,${{ needs.prepare.outputs.total }}"
+          ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$out" | grep -q aac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.video_id }}_3840x2160
+          path: ${{ inputs.video_id }}_3840x2160.mp4
+          retention-days: 7
+          compression-level: 0
